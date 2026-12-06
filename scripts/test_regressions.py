@@ -23,6 +23,14 @@ class ModuleRegressionTests(unittest.TestCase):
         (self.module_directory / 'config').mkdir()
         (self.module_directory / 'module.prop').write_text('version=test\n', encoding='utf-8')
         self.process_environment = os.environ.copy()
+        # Never let the tests move real processes between host cgroups.
+        self.cgroup_roots = [pathlib.Path(self.temporary_directory.name) / 'cgroup' / name for name in ['v2', 'freezer']]
+        for cgroup_root in self.cgroup_roots:
+            cgroup_root.mkdir(parents=True)
+            (cgroup_root / 'cgroup.procs').write_text('', encoding='utf-8')
+        missing_cgroup_root = pathlib.Path(self.temporary_directory.name) / 'cgroup' / 'absent'
+        self.process_environment['EASYTIER_CGROUP_ROOTS'] = ' '.join(
+            str(path) for path in [*self.cgroup_roots, missing_cgroup_root])
         if platform.system() != 'Linux':
             fake_command_directory = pathlib.Path(self.temporary_directory.name) / 'fake-commands'
             fake_command_directory.mkdir()
@@ -149,7 +157,9 @@ class ModuleRegressionTests(unittest.TestCase):
     def test_upgrade_cleanup_removes_only_legacy_web_files_and_preserves_boot_choice(self):
         active_module = self.module_directory
         staging_module = pathlib.Path(self.temporary_directory.name) / 'staging'
-        staging_module.mkdir()
+        (staging_module / 'config').mkdir(parents=True)
+        (staging_module / 'config/config.toml').write_text('instance_name = "sample"\n', encoding='utf-8')
+        (active_module / 'disable_keepalive').touch()
         web_config = active_module / 'config/web'
         web_config.mkdir()
         (active_module / 'config/config.toml').write_text('instance_name = "keep"\n', encoding='utf-8')
@@ -192,6 +202,10 @@ class ModuleRegressionTests(unittest.TestCase):
         self.assertEqual((active_module / 'config/config.toml').read_text(encoding='utf-8'), 'instance_name = "keep"\n')
         self.assertEqual((active_module / 'config/command_args').read_text(encoding='utf-8'), '--network-name keep\n')
         self.assertFalse((staging_module / 'start_on_boot').exists())
+        self.assertEqual((staging_module / 'config/config.toml').read_text(encoding='utf-8'), 'instance_name = "keep"\n')
+        self.assertEqual((staging_module / 'config/command_args').read_text(encoding='utf-8'), '--network-name keep\n')
+        self.assertTrue((staging_module / 'disable_keepalive').exists())
+        self.assertFalse((staging_module / 'enable_IP_rule').exists())
 
     def prepare_native_core(self):
         if platform.system() != 'Linux' or not pathlib.Path('/proc/self/stat').exists():
@@ -321,6 +335,27 @@ class ModuleRegressionTests(unittest.TestCase):
             )
             self.assertEqual(json.loads(status.stdout)['core_count'], 1)
             self.assertFalse(pgrep_marker.exists(), 'status should use the registered PID fast path')
+        finally:
+            self.run_control('stop-core')
+
+    def test_detach_from_app_cgroup_writes_pid_to_every_existing_root(self):
+        result = subprocess.run(
+            ['sh', '-c', '. "$1/common.sh"; detach_from_app_cgroup 4242 && ! detach_from_app_cgroup not-a-pid',
+             'detach-test', str(self.module_directory)],
+            env=self.process_environment, text=True, capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for cgroup_root in self.cgroup_roots:
+            self.assertEqual((cgroup_root / 'cgroup.procs').read_text(encoding='utf-8'), '4242\n')
+
+    def test_start_core_detaches_launched_core_from_app_cgroup(self):
+        self.prepare_native_core()
+        started = self.run_control('start-core')
+        try:
+            self.assertEqual(started.returncode, 0, started.stdout)
+            core_pid = (self.module_directory / 'run/easytier-core.pid').read_text(encoding='utf-8').split()[0]
+            for cgroup_root in self.cgroup_roots:
+                self.assertEqual((cgroup_root / 'cgroup.procs').read_text(encoding='utf-8'), f'{core_pid}\n')
         finally:
             self.run_control('stop-core')
 

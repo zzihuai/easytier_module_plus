@@ -2,12 +2,12 @@
 
 这是基于 [EasyTier/EasyTier](https://github.com/EasyTier/EasyTier) 的 Android 模块，用于在 Magisk / KernelSU / APatch 环境中运行 EasyTier，并通过管理器模块前端提供控制台。
 
-当前打包版本：`v2.6.4-module-ui4`
+当前打包版本：`v2.6.4-module-ui7`
 
 仓库内已附带可刷入 zip：
 
 ```text
-dist/EasyTier-Magisk-v2.6.4-module-ui4.zip
+dist/EasyTier-Magisk-v2.6.4-module-ui7.zip
 ```
 
 模块安装后的默认目录：
@@ -50,7 +50,7 @@ dist/EasyTier-Magisk-v2.6.4-module-ui4.zip
 1. 将仓库内的以下 zip 复制到手机：
 
    ```text
-   dist/EasyTier-Magisk-v2.6.4-module-ui4.zip
+   dist/EasyTier-Magisk-v2.6.4-module-ui7.zip
    ```
 
 2. 在 Magisk / KernelSU / APatch 中刷入该模块。

@@ -3,9 +3,12 @@ MODDIR=${0%/*}
 # shellcheck source=/dev/null
 . "${MODDIR}/common.sh"
 
-log_msg "core guard started"
+log_msg "core guard started (pid $$)"
+detach_from_app_cgroup $$
+harden_process $$
+# Never die from a hangup when the parent (magiskd / manager shell) goes away.
+trap '' HUP
 
-GUARD_LOCK_DIR="${RUN_DIR}/core-guard.lock"
 GUARD_START_TIME=""
 
 read_guard_start_time() {
@@ -66,9 +69,17 @@ release_guard_lock() {
 
 claim_guard_lock || exit 0
 trap 'release_guard_lock; control_lock_release' 0
-trap 'exit 0' 1 2 3 15
+trap 'log_msg "core guard got SIGTERM; exiting"; exit 0' 15
+trap 'log_msg "core guard got SIGINT; exiting"; exit 0' 2
+trap 'log_msg "core guard got SIGQUIT; exiting"; exit 0' 3
+
+guard_cycle_count=0
 
 while true; do
+    if ! keepalive_enabled; then
+        log_msg "keep-alive switched off; guard exiting"
+        exit 0
+    fi
     if control_lock_acquire 1; then
         if [ -f "${CORE_DISABLE_FILE}" ]; then
             update_module_description "主程序已关闭 | $(redir_status)"
@@ -76,12 +87,21 @@ while true; do
                 log_msg "core disabled by switch; stopping"
                 kill_core || log_msg "core stop failed while disabled"
             fi
+        elif read_registered_core_pid; then
+            # Cheap fast path: the registered pid+start time still match, so no
+            # full pgrep scan is needed every cycle.
+            # Also repairs a core (and supervisor) started from an app cgroup by
+            # an older module version, without restarting it.
+            detach_from_app_cgroup "${registered_core_pid}"
+            running_supervisor_pid=$(supervisor_pid) && detach_from_app_cgroup "${running_supervisor_pid}"
+            update_module_description "主程序正在运行（$(core_mode)）| $(redir_status)"
         elif core_process_records; then
             if [ "${CORE_PROCESS_COUNT}" -gt 1 ]; then
                 log_msg "multiple easytier-core processes found: ${CORE_PROCESS_RECORDS}"
                 update_module_description "检测到多个主程序，请手动重启清理"
             elif [ "${CORE_PROCESS_COUNT}" -eq 0 ]; then
-                start_core_once >/dev/null 2>&1 || true
+                log_msg "core is not running; starting it"
+                start_core_once >/dev/null 2>&1 || log_msg "core start attempt failed"
             else
                 write_core_pid "${CORE_PROCESS_RECORDS%% *}"
                 update_module_description "主程序正在运行（$(core_mode)）| $(redir_status)"
@@ -92,5 +112,11 @@ while true; do
         control_lock_release
     fi
 
-    sleep 5
+    guard_cycle_count=$((guard_cycle_count + 1))
+    if [ "${guard_cycle_count}" -ge 20 ]; then
+        guard_cycle_count=0
+        rotate_log
+        printf '%s\n' "$(now)" > "${RUN_DIR}/guard.heartbeat" 2>/dev/null || true
+    fi
+    sleep "${GUARD_INTERVAL_SECONDS}"
 done

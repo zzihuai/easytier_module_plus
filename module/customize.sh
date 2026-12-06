@@ -16,6 +16,14 @@ if [ -d "$ACTIVE_MODDIR" ] && [ "$ACTIVE_MODDIR" != "$MODPATH" ]; then
     else
         rm -f "$MODPATH/start_on_boot"
     fi
+    # An upgrade must not replace the user's network config with the sample.
+    for KEEP_FILE in config/config.toml config/command_args disable_keepalive enable_IP_rule; do
+        if [ -f "$ACTIVE_MODDIR/$KEEP_FILE" ]; then
+            cp -p "$ACTIVE_MODDIR/$KEEP_FILE" "$MODPATH/$KEEP_FILE"
+        elif [ "$KEEP_FILE" != config/config.toml ]; then
+            rm -f "$MODPATH/$KEEP_FILE"
+        fi
+    done
 else
     [ -e "$MODPATH/start_on_boot" ] || touch "$MODPATH/start_on_boot"
 fi

@@ -68,6 +68,11 @@
             <button id="bootSwitch" class="switch-touch-target" type="button" role="switch" aria-checked="false" aria-label="开机启动" disabled><span class="switch-track"><span class="switch-thumb"></span></span></button>
           </div>
           <div class="list-row">
+            <span class="row-icon"><svg class="icon"><use href="#icon-settings"/></svg></span>
+            <span class="row-copy"><span class="row-title">保活增强</span><span id="keepaliveHint" class="row-supporting">正在读取守护链状态</span></span>
+            <button id="keepaliveSwitch" class="switch-touch-target" type="button" role="switch" aria-checked="true" aria-label="保活增强" disabled><span class="switch-track"><span class="switch-thumb"></span></span></button>
+          </div>
+          <div class="list-row">
             <span class="row-icon"><svg class="icon"><use href="#icon-wifi"/></svg></span>
             <span class="row-copy"><span class="row-title">热点转发</span><span class="row-supporting">通过模块 Action 管理转发</span></span>
             <span id="ipRuleState" class="trailing-state">读取中</span>

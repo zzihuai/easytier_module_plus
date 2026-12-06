@@ -102,6 +102,7 @@ const indexPath = new URL('../module/webroot/index.html', import.meta.url);
 const indexSource = await readFile(indexPath, 'utf8');
 const elementIds = [
   'refreshBtn', 'moduleEnabled', 'coreTitle', 'coreDetails', 'coreActionBtn', 'restartCoreBtn', 'bootSwitch',
+  'keepaliveSwitch', 'keepaliveHint',
   'configFeedback', 'ipRuleState', 'configSummary', 'configFileState', 'argsFileState', 'configTab', 'argsTab',
   'configPanel', 'argsPanel', 'modeHint', 'configFilename', 'argsFilename', 'configEditor', 'argsEditor',
   'loadConfigBtn', 'saveConfigBtn', 'editConfigBtn', 'argsFeedback', 'loadArgsBtn', 'saveArgsBtn', 'removeArgsBtn',

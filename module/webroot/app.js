@@ -12,6 +12,8 @@ const el = {
   coreActionBtn: $('coreActionBtn'),
   restartCoreBtn: $('restartCoreBtn'),
   bootSwitch: $('bootSwitch'),
+  keepaliveSwitch: $('keepaliveSwitch'),
+  keepaliveHint: $('keepaliveHint'),
   configFeedback: $('configFeedback'),
   ipRuleState: $('ipRuleState'),
   configSummary: $('configSummary'),
@@ -350,7 +352,19 @@ function updateCoreControls(status) {
   el.restartCoreBtn.disabled = controlOperationInProgress || !hasCoreToClean;
   el.bootSwitch.disabled = controlOperationInProgress;
   el.bootSwitch.setAttribute('aria-checked', String(status.start_on_boot === true));
+  el.keepaliveSwitch.disabled = controlOperationInProgress;
+  el.keepaliveSwitch.setAttribute('aria-checked', String(status.keepalive_enabled !== false));
+  el.keepaliveHint.textContent = describeKeepalive(status);
   el.ipRuleState.textContent = status.ip_rule_enabled ? '已激活' : '已禁用';
+}
+
+function describeKeepalive(status) {
+  if (status.keepalive_enabled === false) return '已关闭 · 不加固进程、不启动守护链';
+  const supervisorRunning = status.supervisor_running === true;
+  const guardRunning = status.guard_running === true;
+  if (supervisorRunning && guardRunning) return '开启 · 守护链运行中（supervisor + guard）';
+  if (guardRunning) return '开启 · guard 运行中，supervisor 未运行';
+  return '开启 · 守护链未运行，点右侧开关重新拉起';
 }
 
 function renderManagementInfo(status) {
@@ -384,6 +398,9 @@ function refreshStatus() {
         core_discovery_error: true,
         start_on_boot: false,
         ip_rule_enabled: false,
+        keepalive_enabled: true,
+        guard_running: false,
+        supervisor_running: false,
         config_state: 'unknown',
         command_args_state: 'unknown',
       };
@@ -628,6 +645,23 @@ function requestCoreRestart() {
   });
 }
 
+function requestKeepaliveChange() {
+  if (!latestStatus || controlOperationInProgress) return;
+  if (latestStatus.keepalive_enabled === false) {
+    safeAction('开启保活增强', () => runControl('enable-keepalive').then(readControlMessage), {
+      exclusiveControl: true,
+      refreshStatus: true,
+    });
+    return;
+  }
+  openConfirmation('关闭保活增强？', '关闭后不再设置进程优先级加固，也会停止 supervisor 与守护进程；Core 退出后不会自动恢复。', () => {
+    safeAction('关闭保活增强', () => runControl('disable-keepalive').then(readControlMessage), {
+      exclusiveControl: true,
+      refreshStatus: true,
+    });
+  });
+}
+
 function requestBootPreferenceChange() {
   if (!latestStatus || controlOperationInProgress) return;
   if (latestStatus.start_on_boot !== true) {
@@ -707,6 +741,7 @@ function bindCoreControls() {
   el.coreActionBtn.addEventListener('click', performCoreAction);
   el.restartCoreBtn.addEventListener('click', requestCoreRestart);
   el.bootSwitch.addEventListener('click', requestBootPreferenceChange);
+  el.keepaliveSwitch.addEventListener('click', requestKeepaliveChange);
   el.refreshBtn.addEventListener('click', () => safeAction('刷新运行状态', refreshStatus));
 }
 

@@ -3,6 +3,10 @@ MODDIR=${0%/*}
 # shellcheck source=/dev/null
 . "${MODDIR}/common.sh"
 
+# The WebUI runs this script inside the manager app's cgroup; leave it before
+# anything gets forked so core/supervisor/guard never belong to the app.
+detach_from_app_cgroup $$
+
 usage() {
     cat <<EOF
 Usage: $0 COMMAND
@@ -15,6 +19,8 @@ Commands:
   core-version           Print the easytier-core version
   enable-boot            Enable boot startup
   disable-boot           Disable boot startup and stop core
+  enable-keepalive       Enable keep-alive chain (harden + supervisor + guard)
+  disable-keepalive      Disable keep-alive chain and stop supervisor/guard
   read-config            Print config/config.toml
   write-config           Read stdin and replace config/config.toml atomically
   read-command-args      Print config/command_args if present
@@ -63,6 +69,7 @@ case "${1:-}" in
         rm -f "${CORE_DISABLE_FILE}"
         start_core_once >/dev/null 2>&1 || { release_lock; err_json "启动失败或检测到多个 core 实例；请查看日志，必要时执行重启清理"; }
         release_lock
+        ensure_guard_chain || true
         ok_json "easytier-core 已启动"
         ;;
     stop-core)
@@ -80,7 +87,42 @@ case "${1:-}" in
         rm -f "${CORE_DISABLE_FILE}"
         start_core_once >/dev/null 2>&1 || { release_lock; err_json "easytier-core 重启失败，请查看日志"; }
         release_lock
+        ensure_guard_chain || true
         ok_json "easytier-core 已重启"
+        ;;
+    enable-keepalive)
+        require_lock
+        rm -f "${KEEPALIVE_DISABLE_FILE}"
+        if running_guard_pid=$(guard_pid); then
+            detach_from_app_cgroup "${running_guard_pid}"
+            harden_process "${running_guard_pid}"
+        fi
+        if running_supervisor_pid=$(supervisor_pid); then
+            detach_from_app_cgroup "${running_supervisor_pid}"
+        fi
+        if core_process_records; then
+            for keepalive_core_record in ${CORE_PROCESS_RECORDS}; do
+                detach_from_app_cgroup "${keepalive_core_record%%:*}"
+                harden_process "${keepalive_core_record%%:*}"
+            done
+        fi
+        release_lock
+        ensure_guard_chain || true
+        ok_json "保活增强已开启，守护链已就绪"
+        ;;
+    disable-keepalive)
+        require_lock
+        touch "${KEEPALIVE_DISABLE_FILE}"
+        stop_supervisor
+        stop_guard
+        if core_process_records; then
+            for keepalive_core_record in ${CORE_PROCESS_RECORDS}; do
+                soften_process "${keepalive_core_record%%:*}"
+            done
+        fi
+        update_module_description "保活增强已关闭 | $(redir_status)"
+        release_lock
+        ok_json "保活增强已关闭；core 继续运行，但不再自动守护"
         ;;
     enable-boot)
         require_lock

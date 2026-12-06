@@ -2,12 +2,12 @@
 
 这是基于 [EasyTier/EasyTier](https://github.com/EasyTier/EasyTier) 的 Android 模块，用于在 Magisk / KernelSU / APatch 环境中运行 EasyTier，并通过管理器模块前端提供控制台。
 
-当前打包版本：`v2.6.4-module-ui4`
+当前打包版本：`v2.6.4-module-ui7`
 
 仓库内已附带可刷入 zip：
 
 ```text
-dist/EasyTier-Magisk-v2.6.4-module-ui4.zip
+dist/EasyTier-Magisk-v2.6.4-module-ui7.zip
 ```
 
 模块安装后的默认目录：
@@ -50,7 +50,7 @@ dist/EasyTier-Magisk-v2.6.4-module-ui4.zip
 1. 将仓库内的以下 zip 复制到手机：
 
    ```text
-   dist/EasyTier-Magisk-v2.6.4-module-ui4.zip
+   dist/EasyTier-Magisk-v2.6.4-module-ui7.zip
    ```
 
 2. 在 Magisk / KernelSU / APatch 中刷入该模块。
@@ -255,7 +255,7 @@ module/
 
 ## 本地构建与测试
 
-运行 `python3 scripts/test_regressions.py` 和 `node scripts/test_frontend.mjs` 执行回归测试；Linux 主机上还会编译原生假 core，验证并发启动和多实例停止。macOS 不具备 Linux `/proc` 进程映像接口，原生进程测试会跳过。运行 `bash scripts/package.sh` 生成新安装包，再运行 `python3 scripts/verify.py dist/EasyTier-Magisk-v2.6.4-module-ui4.zip` 验证。
+运行 `python3 scripts/test_regressions.py` 和 `node scripts/test_frontend.mjs` 执行回归测试；Linux 主机上还会编译原生假 core，验证并发启动和多实例停止。macOS 不具备 Linux `/proc` 进程映像接口，原生进程测试会跳过。运行 `bash scripts/package.sh` 生成新安装包，再运行 `python3 scripts/verify.py dist/EasyTier-Magisk-v2.6.4-module-ui7.zip` 验证。
 
 最终的空编辑框键盘行为仍需在 Android 管理器 WebView 上验收。
 

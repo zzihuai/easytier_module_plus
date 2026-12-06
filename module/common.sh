@@ -20,6 +20,12 @@ CONTROL_LOCK_OWNER_DIR=""
 CONTROL_LOCK_OWNER_START=""
 RUN_DIR="${MODDIR}/run"
 CORE_PID_FILE="${RUN_DIR}/easytier-core.pid"
+GUARD_LOCK_DIR="${RUN_DIR}/core-guard.lock"
+GUARD_SUPERVISOR_PID_FILE="${RUN_DIR}/guard-supervisor.pid"
+KEEPALIVE_DISABLE_FILE="${MODDIR}/disable_keepalive"
+LOG_ROTATE_BYTES=1048576
+LOG_KEEP_LINES=800
+GUARD_INTERVAL_SECONDS=15
 
 mkdir -p "${CONFIG_DIR}" "${RUN_DIR}" 2>/dev/null
 
@@ -29,6 +35,168 @@ now() {
 
 log_msg() {
     echo "[$(now)] $*" >> "${LOG_FILE}"
+}
+
+# Keep log.log bounded: core output is appended there, so it must never be
+# truncated at startup (that used to wipe the evidence of why core exited).
+rotate_log() {
+    [ -f "${LOG_FILE}" ] || return 0
+    log_size=$(wc -c < "${LOG_FILE}" 2>/dev/null) || return 0
+    case "${log_size}" in ''|*[!0-9]*) return 0 ;; esac
+    [ "${log_size}" -gt "${LOG_ROTATE_BYTES}" ] || return 0
+    tail -n "${LOG_KEEP_LINES}" "${LOG_FILE}" > "${LOG_FILE}.tmp.$$" 2>/dev/null || { rm -f "${LOG_FILE}.tmp.$$"; return 1; }
+    mv "${LOG_FILE}.tmp.$$" "${LOG_FILE}" 2>/dev/null || return 1
+}
+
+# Master switch for every keep-alive enhancement (oom hardening, supervisor,
+# auto-start from module control). Default: enabled. The WebUI switch and
+# `control.sh enable-keepalive|disable-keepalive` only toggle this flag file, so
+# nothing here depends on a reboot.
+keepalive_enabled() {
+    [ ! -f "${KEEPALIVE_DISABLE_FILE}" ]
+}
+
+# Pull the daemon out of the low memory killer / app reaper range. -900 is the
+# Android "persistent" class: lmkd and the kernel OOM killer skip it, while it
+# stays below -1000 so it can never make the kernel panic under OOM.
+harden_process() {
+    keepalive_enabled || return 0
+    echo -900 > "/proc/${1:-$$}/oom_score_adj" 2>/dev/null || true
+}
+
+# Undo harden_process() when the switch is turned off.
+soften_process() {
+    echo 0 > "/proc/${1:-$$}/oom_score_adj" 2>/dev/null || true
+}
+
+# A process launched from the manager WebUI (ksu exec) or a temporary-root app
+# inherits that app's cgroup (/apps/uid_XXXXX/pid_YYYY). Android then freezes it
+# whenever the app is cached and kills the whole group when the app dies, no
+# matter that it runs as root or what oom_score_adj says. Moving the process to
+# the root group of every hierarchy detaches it from the app's lifecycle.
+# Children forked afterwards inherit the root group. Unconditional on purpose:
+# this is about correctness, not the optional keep-alive hardening.
+CGROUP_ROOTS="${EASYTIER_CGROUP_ROOTS:-/sys/fs/cgroup /dev/freezer /dev/cpuset /dev/cpuctl /dev/blkio /dev/memcg /dev/stune}"
+
+detach_from_app_cgroup() {
+    detach_pid="${1:-$$}"
+    case "${detach_pid}" in ''|*[!0-9]*) return 1 ;; esac
+    for cgroup_root in ${CGROUP_ROOTS}; do
+        [ -f "${cgroup_root}/cgroup.procs" ] || continue
+        echo "${detach_pid}" > "${cgroup_root}/cgroup.procs" 2>/dev/null || true
+    done
+    return 0
+}
+
+# PID of the running core guard, taken from its own lock directory and
+# validated through /proc, so neither a recycled PID nor the supervisor wrapper
+# (whose command line also mentions easytier_core.sh) can be mistaken for it.
+guard_pid() {
+    [ -f "${GUARD_LOCK_DIR}/pid" ] || return 1
+    guard_lock_pid=$(sed -n '1p' "${GUARD_LOCK_DIR}/pid" 2>/dev/null)
+    guard_lock_start=$(sed -n '1p' "${GUARD_LOCK_DIR}/start" 2>/dev/null)
+    case "${guard_lock_pid}" in ''|*[!0-9]*) return 1 ;; esac
+    kill -0 "${guard_lock_pid}" 2>/dev/null || return 1
+    if [ -n "${guard_lock_start}" ]; then
+        guard_lock_current_start=$(process_start_time_for_pid "${guard_lock_pid}") || return 1
+        [ "${guard_lock_current_start}" = "${guard_lock_start}" ] || return 1
+    fi
+    echo "${guard_lock_pid}"
+}
+
+# PID of the supervising loop that keeps the guard alive, validated through
+# /proc so a recycled PID is never mistaken for a live supervisor.
+supervisor_pid() {
+    [ -f "${GUARD_SUPERVISOR_PID_FILE}" ] || return 1
+    supervisor_file_pid=$(sed -n '1p' "${GUARD_SUPERVISOR_PID_FILE}" 2>/dev/null)
+    case "${supervisor_file_pid}" in ''|*[!0-9]*) return 1 ;; esac
+    kill -0 "${supervisor_file_pid}" 2>/dev/null || return 1
+    echo "${supervisor_file_pid}"
+}
+
+# The supervisor is the layer that survives a guard kill. It writes its own PID
+# (setsid may or may not fork, so $! cannot be trusted) and stops as soon as the
+# keep-alive switch is turned off.
+start_supervisor() {
+    keepalive_enabled || return 1
+    supervisor_pid >/dev/null 2>&1 && return 0
+    [ -x "${MODDIR}/easytier_core.sh" ] || return 1
+    supervisor_script='printf "%s\n" "$$" > "$2"
+[ -f "$3" ] && exit 0
+echo -900 > "/proc/$$/oom_score_adj" 2>/dev/null || true
+while [ ! -f "$3" ]; do "$1"; sleep 15; done'
+    if command -v setsid >/dev/null 2>&1; then
+        setsid sh -c "${supervisor_script}" easytier-guard "${MODDIR}/easytier_core.sh" \
+            "${GUARD_SUPERVISOR_PID_FILE}" "${KEEPALIVE_DISABLE_FILE}" </dev/null >> "${LOG_FILE}" 2>&1 &
+        supervisor_wait_count=0
+        while [ "${supervisor_wait_count}" -lt 10 ]; do
+            supervisor_pid >/dev/null 2>&1 && break
+            sleep 0.2
+            supervisor_wait_count=$((supervisor_wait_count + 1))
+        done
+        if supervisor_pid >/dev/null 2>&1; then
+            log_msg "guard supervisor started (pid $(supervisor_pid))"
+            return 0
+        fi
+        log_msg "setsid supervisor launch did not take; retrying without setsid"
+    fi
+    sh -c "${supervisor_script}" easytier-guard "${MODDIR}/easytier_core.sh" \
+        "${GUARD_SUPERVISOR_PID_FILE}" "${KEEPALIVE_DISABLE_FILE}" </dev/null >> "${LOG_FILE}" 2>&1 &
+    log_msg "guard supervisor started without setsid"
+    return 0
+}
+
+stop_supervisor() {
+    supervisor_stop_pid=$(supervisor_pid) || {
+        rm -f "${GUARD_SUPERVISOR_PID_FILE}" 2>/dev/null
+        return 0
+    }
+    kill "${supervisor_stop_pid}" 2>/dev/null || true
+    supervisor_wait_count=0
+    while [ "${supervisor_wait_count}" -lt 25 ] && kill -0 "${supervisor_stop_pid}" 2>/dev/null; do
+        sleep 0.2
+        supervisor_wait_count=$((supervisor_wait_count + 1))
+    done
+    kill -9 "${supervisor_stop_pid}" 2>/dev/null || true
+    rm -f "${GUARD_SUPERVISOR_PID_FILE}" 2>/dev/null
+    log_msg "guard supervisor stopped"
+}
+
+# Used after a manual start and by the WebUI switch: if the guard is gone, bring
+# the whole chain back up. Everything here runs from module control, so it works
+# without a reboot.
+ensure_guard_chain() {
+    keepalive_enabled || return 0
+    if keepalive_enabled; then
+        start_supervisor >/dev/null 2>&1
+        guard_wait_count=0
+        while [ "${guard_wait_count}" -lt 10 ]; do
+            guard_pid >/dev/null 2>&1 && return 0
+            sleep 0.2
+            guard_wait_count=$((guard_wait_count + 1))
+        done
+    fi
+    guard_pid >/dev/null 2>&1 && return 0
+    [ -x "${MODDIR}/easytier_core.sh" ] || return 1
+    log_msg "core guard is not running; starting it directly"
+    "${MODDIR}/easytier_core.sh" </dev/null >> "${LOG_FILE}" 2>&1 &
+    return 0
+}
+
+# Stop the guard itself (only the keep-alive switch does this; stopping the core
+# must never stop the guard).
+stop_guard() {
+    guard_stop_pid=$(guard_pid) || { rm -rf "${GUARD_LOCK_DIR}" 2>/dev/null; return 0; }
+    log_msg "stopping core guard (pid ${guard_stop_pid})"
+    kill "${guard_stop_pid}" 2>/dev/null || true
+    guard_wait_count=0
+    while [ "${guard_wait_count}" -lt 25 ] && kill -0 "${guard_stop_pid}" 2>/dev/null; do
+        sleep 0.2
+        guard_wait_count=$((guard_wait_count + 1))
+    done
+    kill -9 "${guard_stop_pid}" 2>/dev/null || true
+    rm -rf "${GUARD_LOCK_DIR}" 2>/dev/null
+    return 0
 }
 
 json_escape() {
@@ -246,16 +414,18 @@ start_core_once() {
         fi
         log_msg "starting easytier-core with command_args"
         # shellcheck disable=SC2086
-        TZ=Asia/Shanghai "${EASYTIER_CORE}" ${final_args} </dev/null > "${LOG_FILE}" 2>&1 &
+        TZ=Asia/Shanghai "${EASYTIER_CORE}" ${final_args} </dev/null >> "${LOG_FILE}" 2>&1 &
     else
         log_msg "starting easytier-core with config.toml"
         if grep -q "^[[:space:]]*hostname[[:space:]]*=" "${CONFIG_FILE}" 2>/dev/null; then
-            TZ=Asia/Shanghai "${EASYTIER_CORE}" -c "${CONFIG_FILE}" </dev/null > "${LOG_FILE}" 2>&1 &
+            TZ=Asia/Shanghai "${EASYTIER_CORE}" -c "${CONFIG_FILE}" </dev/null >> "${LOG_FILE}" 2>&1 &
         else
-            TZ=Asia/Shanghai "${EASYTIER_CORE}" -c "${CONFIG_FILE}" --hostname "${device_hostname}" </dev/null > "${LOG_FILE}" 2>&1 &
+            TZ=Asia/Shanghai "${EASYTIER_CORE}" -c "${CONFIG_FILE}" --hostname "${device_hostname}" </dev/null >> "${LOG_FILE}" 2>&1 &
         fi
     fi
     launched_pid=$!
+    detach_from_app_cgroup "${launched_pid}"
+    harden_process "${launched_pid}"
     launched_start_time=""
     wait_count=0
     while [ "${wait_count}" -lt 20 ]; do
@@ -299,6 +469,9 @@ module_status_json() {
     if [ -f "${CORE_DISABLE_FILE}" ]; then core_enabled=false; else core_enabled=true; fi
     if [ -f "${START_ON_BOOT_FILE}" ]; then start_on_boot=true; else start_on_boot=false; fi
     if [ -f "${IP_RULE_ENABLE_FILE}" ]; then ip_rule_enabled=true; else ip_rule_enabled=false; fi
+    if keepalive_enabled; then keepalive_state=true; else keepalive_state=false; fi
+    if guard_pid >/dev/null 2>&1; then guard_state=true; else guard_state=false; fi
+    if supervisor_pid >/dev/null 2>&1; then supervisor_state=true; else supervisor_state=false; fi
     read_configuration_status
     module_version=""
     if [ -r "${MODULE_PROP}" ]; then
@@ -316,6 +489,9 @@ module_status_json() {
     printf '"core_enabled":%s,' "${core_enabled}"
     printf '"start_on_boot":%s,' "${start_on_boot}"
     printf '"ip_rule_enabled":%s,' "${ip_rule_enabled}"
+    printf '"keepalive_enabled":%s,' "${keepalive_state}"
+    printf '"guard_running":%s,' "${guard_state}"
+    printf '"supervisor_running":%s,' "${supervisor_state}"
     printf '"config_state":"%s",' "${config_state}"
     printf '"command_args_state":"%s",' "${command_args_state}"
     printf '"config_path":"%s",' "${CONFIG_FILE}"
@@ -382,7 +558,10 @@ recover_control_lock() {
     lock_start=$(cat "${CONTROL_LOCK_DIR}/start" 2>/dev/null)
     if [ -n "${lock_owner}" ]; then
         lock_owner_is_stale=0
-        if ! kill -0 "${lock_owner}" 2>/dev/null; then
+        case "${lock_owner}" in
+            *[!0-9]*) lock_owner_is_stale=1 ;;
+        esac
+        if [ "${lock_owner_is_stale}" = 1 ] || ! kill -0 "${lock_owner}" 2>/dev/null; then
             lock_owner_is_stale=1
         elif [ -n "${lock_start}" ] && [ "${lock_start}" != "unknown" ]; then
             current_lock_start=$(process_start_time_for_pid "${lock_owner}")
